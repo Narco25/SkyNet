@@ -7,6 +7,7 @@ output and a configurable context window (num_ctx).
 Configuration (environment variables):
     SKYNET_OLLAMA_URL     default http://localhost:11434
     SKYNET_MODEL          default qwen2.5-coder:7b
+    SKYNET_ESCALATION_MODEL  optional local Ollama model for repair escalation
     SKYNET_TEMPERATURE    default 0.2
     SKYNET_NUM_CTX        default 8192 (lower to 4096 if memory is tight)
     SKYNET_LLM_TIMEOUT    seconds per request, default 600
@@ -25,6 +26,7 @@ from agent.models import FileChangeProposal, Task, TaskPlan
 
 BASE_URL = os.environ.get("SKYNET_OLLAMA_URL", "http://localhost:11434").rstrip("/")
 MODEL = os.environ.get("SKYNET_MODEL", "qwen2.5-coder:7b")
+ESCALATION_MODEL = os.environ.get("SKYNET_ESCALATION_MODEL", "").strip() or None
 TEMPERATURE = float(os.environ.get("SKYNET_TEMPERATURE", "0.2"))
 NUM_CTX = int(os.environ.get("SKYNET_NUM_CTX", "8192"))
 TIMEOUT = float(os.environ.get("SKYNET_LLM_TIMEOUT", "600"))
@@ -58,9 +60,14 @@ def _error_detail(error: urllib.error.HTTPError) -> str:
         return str(error)
 
 
-def _post_chat(messages: list[dict], response_format) -> str:
+def _post_chat(
+    messages: list[dict],
+    response_format,
+    model: str | None = None,
+) -> str:
+    selected_model = model or MODEL
     payload = {
-        "model": MODEL,
+        "model": selected_model,
         "messages": messages,
         "stream": False,
         "options": {"temperature": TEMPERATURE, "num_ctx": NUM_CTX},
@@ -87,8 +94,8 @@ def _post_chat(messages: list[dict], response_format) -> str:
 
         if error.code == 404:
             raise LLMUnavailableError(
-                f"Ollama could not find model '{MODEL}': {detail}\n"
-                f"Pull it with: ollama pull {MODEL}"
+                f"Ollama could not find model '{selected_model}': {detail}\n"
+                f"Pull it with: ollama pull {selected_model}"
             ) from error
 
         raise LLMUnavailableError(
@@ -119,7 +126,11 @@ def _post_chat(messages: list[dict], response_format) -> str:
     return data.get("message", {}).get("content", "") or ""
 
 
-def chat_messages(messages: list[dict], response_format=None) -> str:
+def chat_messages(
+    messages: list[dict],
+    response_format=None,
+    model: str | None = None,
+) -> str:
     """Send a conversation to the model and return the reply text.
 
     `response_format` may be None, "json", or a JSON-schema dict. If this
@@ -134,14 +145,14 @@ def chat_messages(messages: list[dict], response_format=None) -> str:
         fmt = "json"
 
     try:
-        return _post_chat(messages, fmt)
+        return _post_chat(messages, fmt, model=model)
     except _SchemaRejected as rejected:
         _schema_supported = False
         print(
             "Note: this Ollama version rejected schema-constrained output "
             f"({clip(str(rejected), 200)}); falling back to plain JSON mode."
         )
-        return _post_chat(messages, "json")
+        return _post_chat(messages, "json", model=model)
 
 
 def chat(system: str, user: str, json_mode: bool = False) -> str:
@@ -173,6 +184,7 @@ def structured_call(
     model_class: type[BaseModel],
     what: str,
     max_retries: int = MAX_RETRIES,
+    model: str | None = None,
 ):
     """Ask the model for JSON matching `model_class`, retrying with feedback.
 
@@ -191,7 +203,10 @@ def structured_call(
     last_raw = ""
 
     for attempt in range(max_retries + 1):
-        raw = chat_messages(messages, response_format=schema)
+        if model is None:
+            raw = chat_messages(messages, response_format=schema)
+        else:
+            raw = chat_messages(messages, response_format=schema, model=model)
         last_raw = raw
 
         try:
@@ -234,7 +249,8 @@ Rules:
 - Create between 2 and 5 tasks.
 - Each task creates exactly one Python source file: a relative path using
   forward slashes, ending in .py, with every folder and the file name made of
-  letters, digits, and underscores (for example: project_manager.py).
+  letters, digits, and underscores. Use nested package paths when appropriate,
+  such as src/utils.py and src/main.py.
 - Never plan files inside tests/ and never plan conftest.py. Tests are written
   separately.
 - Order the tasks so that each file only imports from files created by EARLIER tasks.
@@ -255,7 +271,7 @@ PLAN_SHAPE = """{
       "id": 1,
       "title": "Short task title",
       "description": "What must be implemented",
-      "file_path": "relative/path/file.py",
+      "file_path": "src/module.py",
       "interface": "def name(arg: type) -> type  # behavior, exceptions raised",
       "acceptance_criteria": "How to tell the task is complete"
     }
@@ -272,7 +288,8 @@ Rules:
   and exceptions.
 - The provided tests already exist and are the specification. Make them pass.
   Never include, modify, or redefine the tests.
-- Import from other project files only the names listed in the project overview.
+- Use the provided project-file AST signatures and module paths to import
+  existing functions and classes. Import only names listed in that overview.
 - Use only the Python standard library.
 - If modifying an existing file, return the entire updated file.
 - Do not invent unrelated features.
@@ -320,6 +337,26 @@ def plan_tasks(goal: str) -> TaskPlan:
     return structured_call(PLANNER_SYSTEM, user, TaskPlan, "planner")
 
 
+def _builder_user_prompt(
+    goal: str,
+    plan_summary: str,
+    task: Task,
+    test_content: str,
+    overview: str,
+    existing_file_content: str,
+) -> str:
+    return (
+        f"Overall goal:\n{goal}\n\n"
+        f"Project plan:\n{plan_summary}\n\n"
+        f"{_task_block(task)}\n\n"
+        f"Existing project modules and AST signatures:\n{overview}\n\n"
+        f"Tests that must pass (do not modify):\n```python\n{test_content}\n```\n\n"
+        f"Existing content of {task.file_path}, which may be empty:\n"
+        f"```python\n{existing_file_content}\n```\n\n"
+        f"Return JSON exactly in this shape:\n{PROPOSAL_SHAPE}"
+    )
+
+
 def propose_file_change(
     goal: str,
     plan_summary: str,
@@ -328,18 +365,54 @@ def propose_file_change(
     overview: str,
     existing_file_content: str,
 ) -> FileChangeProposal:
-    user = (
-        f"Overall goal:\n{goal}\n\n"
-        f"Project plan:\n{plan_summary}\n\n"
-        f"{_task_block(task)}\n\n"
-        f"Other project files (signatures only):\n{overview}\n\n"
-        f"Tests that must pass (do not modify):\n```python\n{test_content}\n```\n\n"
-        f"Existing content of {task.file_path}, which may be empty:\n"
-        f"```python\n{existing_file_content}\n```\n\n"
-        f"Return JSON exactly in this shape:\n{PROPOSAL_SHAPE}"
+    user = _builder_user_prompt(
+        goal,
+        plan_summary,
+        task,
+        test_content,
+        overview,
+        existing_file_content,
     )
 
     return structured_call(BUILDER_SYSTEM, user, FileChangeProposal, "builder")
+
+
+def escalate_file_change(
+    goal: str,
+    plan_summary: str,
+    task: Task,
+    test_content: str,
+    overview: str,
+    original_file_content: str,
+    failed_file_content: str,
+    reviewer_errors: str,
+    model: str,
+) -> FileChangeProposal:
+    original_prompt = _builder_user_prompt(
+        goal,
+        plan_summary,
+        task,
+        test_content,
+        overview,
+        original_file_content,
+    )
+    user = (
+        "The local Builder exhausted its repair attempts. Repair the failed file "
+        "using the original task context, current code, and reviewer diagnostics.\n\n"
+        f"Original Builder system prompt:\n{BUILDER_SYSTEM}\n\n"
+        f"Original Builder user prompt:\n{original_prompt}\n\n"
+        f"Failed code:\n```python\n{failed_file_content}\n```\n\n"
+        f"Reviewer error logs:\n{reviewer_errors}\n\n"
+        f"Return JSON exactly in this shape:\n{PROPOSAL_SHAPE}"
+    )
+
+    return structured_call(
+        REPAIR_SYSTEM,
+        user,
+        FileChangeProposal,
+        "escalation repair agent",
+        model=model,
+    )
 
 
 def repair_file_change(
@@ -355,7 +428,7 @@ def repair_file_change(
         f"Overall goal:\n{goal}\n\n"
         f"Project plan:\n{plan_summary}\n\n"
         f"{_task_block(task)}\n\n"
-        f"Other project files (signatures only):\n{overview}\n\n"
+        f"Existing project modules and AST signatures:\n{overview}\n\n"
         f"Tests that must pass (do not modify):\n```python\n{test_content}\n```\n\n"
         f"Current content of {task.file_path}:\n"
         f"```python\n{existing_file_content}\n```\n\n"

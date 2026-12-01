@@ -1,0 +1,7 @@
+[
+  "Build a command-line tool that converts temperatures between Celsius and Fahrenheit, validates input, and supports batch conversion from a text file.",
+  "Build a tool that reads CSV files and writes equivalent JSON, with a configurable delimiter and clear validation errors.",
+  "Build a local task-list CLI with add, list, and complete commands that stores tasks in a JSON file.",
+  "Build a log analyzer that counts severity levels in a text log and writes a JSON summary.",
+  "Build an expense tracker that validates transactions, aggregates totals by category, and exports a CSV report."
+]

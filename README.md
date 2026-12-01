@@ -36,6 +36,7 @@ It is built for modest hardware: it was developed on a 16 GB RAM laptop with no 
 - **Human responsible:** you approve every file change, and you decide what to keep.
 - **Test first:** tests define the expected behavior before any implementation exists.
 - **Small tasks:** each task creates exactly one file and is verified on its own.
+- **Multi-file projects:** tasks can target nested Python paths such as `src/utils.py`; package directories and `__init__.py` files are created automatically.
 - **Isolated workspaces:** each generated project lives in its own directory.
 - **Explicit tools:** agents only *propose* text. The Python orchestrator decides what is written and where.
 
@@ -81,6 +82,7 @@ Each agent sees only what it needs: the target file, the task's interface, signa
 - Windows 11, Linux, or macOS
 - Python 3.10 or newer
 - [Ollama](https://ollama.com/), ideally a recent release. Older versions that do not support schema-constrained output fall back to plain JSON mode automatically.
+- Docker Desktop or Docker Engine is recommended for isolated test execution. Tests fall back to the host if Docker is unavailable.
 - At least one locally installed Ollama model
 
 Recommended models:
@@ -135,7 +137,11 @@ Check that Ollama is running:
 curl http://localhost:11434/api/tags
 ```
 
-> **Why `pytest` is a dependency:** generated projects are tested with the same Python interpreter that runs SkyNet, so pytest must be installed in the same environment.
+> **Why `pytest` and `black` are dependencies:** generated projects are tested with the same Python interpreter that runs SkyNet, and the formatter runs Black through that interpreter.
+
+After an implementation is accepted, the registered `format_code` tool runs Black on it before reviewer checks.
+
+When Docker is available, SkyNet runs generated tests in a network-disabled `python:3.11-slim`-based container. The first run builds a local image with pytest (pulling the base image and package if needed); if Docker or its daemon is unavailable, test execution falls back to the host.
 
 ## Usage
 
@@ -151,12 +157,25 @@ SkyNet shows each proposed test file and implementation, then asks whether to ap
 
 | Option | Description |
 | --- | --- |
+| `--resume` | Resume the saved run for the project, without supplying the goal again |
 | `goal` | The software goal for SkyNet to work toward |
 | `--project` | **Required.** Project name: lowercase letters, numbers, and hyphens, up to 64 characters (for example `todo-app`) |
 | `--auto` | Pressing Enter approves a proposed change instead of rejecting it |
 | `--reuse` | Allow building in a project directory that already contains files |
 
 By default SkyNet refuses to run in a project directory that already has files, because leftover tests from an earlier run can contradict the new plan. Pass `--reuse` if you really want to build on top of them. Old tests will then be included in the final full test run.
+
+Run state is saved in `.skynet_state.json` in the project directory. For example, resume `todo-app` with `python main.py --project todo-app --resume`. Verified tasks are skipped; unfinished tasks are retried.
+
+### Benchmarking models
+
+Run the fixed five-goal benchmark with an Ollama model:
+
+```bash
+python benchmarks/run_benchmarks.py --model qwen2.5-coder:7b
+```
+
+The script automatically approves proposed changes, uses a fresh project for each goal, reports elapsed time, pass rate, and retries, and saves per-goal results under `benchmarks/results_<model>.json` (unsafe filename characters are replaced).
 
 ### Review modes
 
@@ -217,6 +236,7 @@ Settings are read from environment variables.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `SKYNET_MODEL` | `qwen2.5-coder:7b` | Ollama model to use |
+| `SKYNET_ESCALATION_MODEL` | unset | Optional second local Ollama model, used after three failed reviewer attempts |
 | `SKYNET_OLLAMA_URL` | `http://localhost:11434` | Where Ollama is listening |
 | `SKYNET_NUM_CTX` | `8192` | Context window in tokens. Lower it (for example `4096`) if you run short on memory |
 | `SKYNET_TEMPERATURE` | `0.2` | Sampling temperature |
@@ -234,6 +254,8 @@ On Windows PowerShell:
 $env:SKYNET_MODEL = "llama3.1:8b-instruct-q5_K_M"
 python main.py --project todo-app "..."
 ```
+
+Escalation uses the same local Ollama endpoint and sends the original builder context, failed code, and reviewer errors to the configured local model. It does not use an external API or `ESCALATION_API_KEY`.
 
 ## Safety model
 

@@ -3,6 +3,7 @@
 import json
 import re
 import sys
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -10,6 +11,7 @@ from pydantic import ValidationError
 from agent import llm, orchestrator, reviewer, tools
 from agent.context import extract_signatures, import_name_for, project_overview
 from agent.models import FileChangeProposal, Task, TaskPlan, validate_source_path
+from agent.state import StateManager
 
 
 @pytest.fixture()
@@ -39,7 +41,7 @@ def make_task(task_id=1, path="mathops.py", title="Math ops"):
     [
         "/etc/passwd", "../x.py", "a/../../x.py", "C:/x.py", "a\\b.py",
         "notes.txt", "tests/helper.py", "conftest.py", "test_thing.py",
-        "thing_test.py", "my-module.py", "class.py", "a/b/c/d.py", "",
+        "thing_test.py", "my-module.py", "class.py", "",
     ],
 )
 def test_validate_source_path_rejects(bad):
@@ -49,6 +51,9 @@ def test_validate_source_path_rejects(bad):
 
 def test_validate_source_path_accepts_and_normalises():
     assert validate_source_path("./pkg/mod.py") == "pkg/mod.py"
+    assert validate_source_path("src/features/auth/utils.py") == (
+        "src/features/auth/utils.py"
+    )
 
 
 def test_plan_requires_between_two_and_five_unique_tasks():
@@ -79,6 +84,25 @@ def test_proposal_strips_code_fences_and_adds_newline():
 
     with pytest.raises(ValidationError):
         FileChangeProposal(full_file_content="   \n")
+
+
+def test_state_manager_round_trips_plan_and_task_statuses(tmp_path):
+    plan = TaskPlan.model_validate(
+        {
+            "project_name": "demo",
+            "summary": "two tasks",
+            "tasks": [make_task(1, "mathops.py"), make_task(2, "stats.py")],
+        }
+    )
+    manager = StateManager(tmp_path)
+    statuses = {1: "verified", 2: "in_progress"}
+
+    manager.save("goal", plan, statuses)
+    loaded = manager.load()
+
+    assert loaded.goal == "goal"
+    assert loaded.plan == plan
+    assert loaded.task_statuses == statuses
 
 
 # ----------------------------------------------------------------- tools
@@ -166,6 +190,217 @@ def test_run_command_only_allows_current_interpreter(workspace):
         reviewer.run_command("demo", ["rm", "-rf", "/"])
 
 
+def test_format_code_tool_formats_project_file(workspace):
+    tools.create_project("demo")
+    tools.write_project_file("demo", "src/example.py", "def add(a,b):\n return a+b\n")
+
+    result = tools.TOOL_REGISTRY.run("format_code", "demo", "src/example.py")
+
+    assert result.passed
+    assert tools.read_project_file("demo", "src/example.py") == (
+        "def add(a, b):\n    return a + b\n"
+    )
+
+
+def test_tool_registry_rejects_unknown_tool():
+    with pytest.raises(ValueError, match="Unknown tool"):
+        tools.TOOL_REGISTRY.run("unknown", "demo", "example.py")
+
+
+def test_build_task_runs_formatter_before_reviewer(workspace, monkeypatch):
+    tools.create_project("demo")
+    plan = TaskPlan.model_validate(
+        {
+            "project_name": "demo",
+            "summary": "example",
+            "tasks": [
+                make_task(1, "example.py"),
+                make_task(2, "other.py"),
+            ],
+        }
+    )
+    task = plan.tasks[0]
+    sequence = []
+    success = reviewer.ReviewResult(
+        reviewer.CommandResult(["compile"], 0),
+        reviewer.CommandResult(["pytest"], 0),
+    )
+    monkeypatch.setattr(
+        orchestrator,
+        "propose_file_change",
+        lambda **kwargs: FileChangeProposal(full_file_content="def run(): pass"),
+    )
+    monkeypatch.setattr(orchestrator, "review_proposal", lambda *args: True)
+
+    def format_code(name, project_slug, relative_path):
+        sequence.append(name)
+        return tools.ToolResult(name, True)
+
+    def review(*args):
+        sequence.append("review")
+        return success
+
+    monkeypatch.setattr(tools.TOOL_REGISTRY, "run", format_code)
+    monkeypatch.setattr(orchestrator, "review_change", review)
+
+    result = orchestrator.build_task(
+        "goal", plan, task, "tests/test_example.py", "demo", auto_mode=True
+    )
+
+    assert result.status == orchestrator.VERIFIED
+    assert sequence == ["format_code", "review"]
+
+
+def test_build_task_escalates_after_three_reviewer_failures(workspace, monkeypatch):
+    tools.create_project("demo")
+    plan = TaskPlan.model_validate(
+        {
+            "project_name": "demo",
+            "summary": "example",
+            "tasks": [
+                make_task(1, "example.py"),
+                make_task(2, "other.py"),
+            ],
+        }
+    )
+    task = plan.tasks[0]
+    monkeypatch.setattr(llm, "ESCALATION_MODEL", "local-repair-model")
+    monkeypatch.setattr(
+        orchestrator,
+        "propose_file_change",
+        lambda **kwargs: FileChangeProposal(full_file_content="def run(): return 0"),
+    )
+    monkeypatch.setattr(
+        orchestrator,
+        "repair_file_change",
+        lambda **kwargs: FileChangeProposal(full_file_content="def run(): return 0"),
+    )
+    monkeypatch.setattr(orchestrator, "review_proposal", lambda *args: True)
+    monkeypatch.setattr(
+        tools.TOOL_REGISTRY,
+        "run",
+        lambda name, project_slug, relative_path: tools.ToolResult(name, True),
+    )
+    reviews = []
+
+    def review(*args):
+        reviews.append(args)
+        if len(reviews) <= orchestrator.MAX_BUILD_ATTEMPTS:
+            return reviewer.ReviewResult(
+                reviewer.CommandResult(["compile"], 0),
+                reviewer.CommandResult(["pytest"], 1, stderr=f"failure-{len(reviews)}"),
+            )
+        return reviewer.ReviewResult(
+            reviewer.CommandResult(["compile"], 0),
+            reviewer.CommandResult(["pytest"], 0),
+        )
+
+    captured = {}
+
+    def escalate(**kwargs):
+        captured.update(kwargs)
+        return FileChangeProposal(full_file_content="def run(): return 1")
+
+    monkeypatch.setattr(orchestrator, "review_change", review)
+    monkeypatch.setattr(orchestrator, "escalate_file_change", escalate)
+
+    result = orchestrator.build_task(
+        "original goal",
+        plan,
+        task,
+        "tests/test_example.py",
+        "demo",
+        auto_mode=True,
+    )
+
+    assert result.status == orchestrator.VERIFIED
+    assert result.attempts == orchestrator.MAX_BUILD_ATTEMPTS + 1
+    assert result.retries == orchestrator.MAX_BUILD_ATTEMPTS
+    assert len(reviews) == orchestrator.MAX_BUILD_ATTEMPTS + 1
+    assert captured["model"] == "local-repair-model"
+    assert captured["goal"] == "original goal"
+    assert captured["original_file_content"] == ""
+    assert all(
+        f"failure-{attempt}" in captured["reviewer_errors"]
+        for attempt in range(1, orchestrator.MAX_BUILD_ATTEMPTS + 1)
+    )
+
+
+def test_docker_test_runner_captures_output_and_disables_network(workspace, monkeypatch):
+    project = tools.create_project("demo")
+    docker_calls = []
+    responses = iter(
+        [
+            SimpleNamespace(returncode=0, stderr=""),
+            SimpleNamespace(returncode=0),
+        ]
+    )
+
+    def fake_run(command, **kwargs):
+        docker_calls.append(command)
+        return next(responses)
+
+    class FakeProcess:
+        returncode = 1
+
+        def __init__(self, command, **kwargs):
+            docker_calls.append(command)
+
+        def communicate(self, timeout=None):
+            return "test stdout", "test stderr"
+
+    monkeypatch.setattr(reviewer.subprocess, "run", fake_run)
+    monkeypatch.setattr(reviewer.subprocess, "Popen", FakeProcess)
+
+    result = reviewer._run_tests_in_docker(
+        project, [sys.executable, "-m", "pytest", "-q", "tests"]
+    )
+
+    assert result is not None
+    assert result.return_code == 1
+    assert result.stdout == "test stdout"
+    assert result.stderr == "test stderr"
+    assert "--network" in docker_calls[-1]
+    assert docker_calls[-1][docker_calls[-1].index("--network") + 1] == "none"
+    assert "python:3.11-slim" in reviewer.DOCKERFILE
+
+
+def test_docker_unavailable_logs_warning_and_returns_none(
+    workspace, monkeypatch, caplog
+):
+    project = tools.create_project("demo")
+    monkeypatch.setattr(
+        reviewer.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=1, stderr="daemon is not running"
+        ),
+    )
+
+    assert reviewer._run_tests_in_docker(project, ["python", "-m", "pytest"]) is None
+    assert "running tests on the host" in caplog.text
+
+
+def test_run_tests_falls_back_to_host_when_docker_unavailable(workspace, monkeypatch):
+    tools.create_project("demo")
+    tools.write_project_file("demo", "tests/test_example.py", "def test_ok(): pass\n")
+    expected = reviewer.CommandResult([sys.executable], 0)
+    calls = []
+
+    monkeypatch.setattr(
+        reviewer, "_run_tests_in_docker", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        reviewer,
+        "run_command",
+        lambda slug, command, timeout: calls.append((slug, command, timeout))
+        or expected,
+    )
+
+    assert reviewer.run_tests("demo").passed
+    assert calls and calls[0][0] == "demo"
+
+
 def test_timeout_is_reported_not_raised(workspace):
     tools.create_project("demo")
     tools.write_project_file(
@@ -236,6 +471,79 @@ def test_structured_call_gives_up(monkeypatch):
         llm.structured_call("s", "u", FileChangeProposal, "builder", max_retries=1)
 
 
+def test_structured_call_can_select_a_local_model(monkeypatch):
+    seen = []
+
+    def fake_chat(messages, response_format=None, model=None):
+        seen.append(model)
+        return '{"explanation": "x", "full_file_content": "y = 1"}'
+
+    monkeypatch.setattr(llm, "chat_messages", fake_chat)
+    llm.structured_call(
+        "system",
+        "user",
+        FileChangeProposal,
+        "escalation",
+        model="local-repair-model",
+    )
+
+    assert seen == ["local-repair-model"]
+
+
+def test_escalation_prompt_contains_original_context_and_review_errors(monkeypatch):
+    captured = {}
+
+    def fake_structured(system, user, model_class, what, model=None):
+        captured.update(system=system, user=user, model=model)
+        return FileChangeProposal(full_file_content="def run(): return 1")
+
+    monkeypatch.setattr(llm, "structured_call", fake_structured)
+    task = Task.model_validate(make_task(2, "src/main.py", "Main"))
+
+    llm.escalate_file_change(
+        goal="original goal",
+        plan_summary="original plan",
+        task=task,
+        test_content="assert run() == 1",
+        overview="# src/utils.py\ndef helper():",
+        original_file_content="",
+        failed_file_content="def run(): return 0",
+        reviewer_errors="assertion failed",
+        model="local-repair-model",
+    )
+
+    assert "Original Builder user prompt" in captured["user"]
+    assert "original goal" in captured["user"]
+    assert "def run(): return 0" in captured["user"]
+    assert "assertion failed" in captured["user"]
+    assert captured["model"] == "local-repair-model"
+
+
+def test_builder_prompt_includes_existing_ast_signatures(monkeypatch):
+    seen = {}
+
+    def fake_structured(system, user, model_class, what):
+        seen["system"] = system
+        seen["user"] = user
+        return FileChangeProposal(full_file_content="def main(): pass")
+
+    monkeypatch.setattr(llm, "structured_call", fake_structured)
+    task = Task.model_validate(make_task(2, "src/main.py", "Main"))
+
+    llm.propose_file_change(
+        goal="goal",
+        plan_summary="summary",
+        task=task,
+        test_content="",
+        overview="# src/utils.py (import as `src.utils`)\ndef helper(value):",
+        existing_file_content="",
+    )
+
+    assert "AST signatures" in seen["user"]
+    assert "src.utils" in seen["user"]
+    assert "def helper(value)" in seen["user"]
+
+
 # ------------------------------------------------------- end to end run
 
 class FakeModel:
@@ -302,6 +610,7 @@ def test_full_run_repairs_and_verifies(workspace, monkeypatch, capsys):
 
     assert summary.success
     assert [r.status for r in summary.results] == ["verified", "verified"]
+    assert [r.retries for r in summary.results] == [1, 0]
     assert fake.calls == [
         "plan",
         "tests:mathops.py", "build:mathops.py", "repair:mathops.py",
@@ -334,6 +643,98 @@ def test_existing_project_requires_reuse(workspace, monkeypatch):
 
     with pytest.raises(orchestrator.ProjectExistsError):
         orchestrator.run_puppetmaster("goal", "demo", auto_mode=True)
+
+
+def test_resume_skips_verified_tasks_and_uses_saved_plan(workspace, monkeypatch):
+    project = tools.create_project("demo")
+    plan = TaskPlan.model_validate(FakeModel.PLAN)
+    StateManager(project).save(
+        "saved goal", plan, {1: "verified", 2: "pending"}
+    )
+    calls = []
+
+    def prepare(*args, **kwargs):
+        calls.append("prepare")
+        return "tests/test_stats.py"
+
+    def build(goal, plan, task, *args, **kwargs):
+        calls.append(f"build:{task.id}:{goal}")
+        return orchestrator.TaskResult(task, orchestrator.VERIFIED)
+
+    monkeypatch.setattr(
+        orchestrator, "plan_tasks", lambda goal: pytest.fail("replanned")
+    )
+    monkeypatch.setattr(orchestrator, "prepare_tests", prepare)
+    monkeypatch.setattr(orchestrator, "build_task", build)
+    monkeypatch.setattr(
+        orchestrator,
+        "run_full_suite",
+        lambda slug: reviewer.CommandResult([], 0),
+    )
+
+    summary = orchestrator.run_puppetmaster(None, "demo", resume=True)
+
+    assert [result.status for result in summary.results] == ["verified", "verified"]
+    assert calls == ["prepare", "build:2:saved goal"]
+    assert StateManager(project).load().task_statuses == {1: "verified", 2: "verified"}
+
+
+def test_build_task_passes_prior_signatures_and_creates_nested_packages(
+    workspace, monkeypatch
+):
+    tools.create_project("demo")
+    tools.write_project_file("demo", "src/utils.py", "def helper(value):\n    return value\n")
+    plan = TaskPlan.model_validate(
+        {
+            "project_name": "demo",
+            "summary": "shared utility and entry point",
+            "tasks": [
+                make_task(1, "src/utils.py", "Utilities"),
+                make_task(2, "src/features/app/main.py", "Main"),
+            ],
+        }
+    )
+    task = plan.tasks[1]
+    tools.write_project_file(
+        "demo",
+        "tests/test_main.py",
+        "from src.features.app.main import main\n\n"
+        "def test_main():\n"
+        "    assert main() == 1\n",
+    )
+    captured = {}
+
+    def propose(**kwargs):
+        captured["overview"] = kwargs["overview"]
+        return FileChangeProposal(
+            full_file_content="from src.utils import helper\n\ndef main():\n    return helper(1)\n"
+        )
+
+    monkeypatch.setattr(orchestrator, "propose_file_change", propose)
+    monkeypatch.setattr(orchestrator, "review_proposal", lambda *args: True)
+
+    result = orchestrator.build_task(
+        "goal", plan, task, "tests/test_main.py", "demo", auto_mode=True
+    )
+
+    assert result.status == orchestrator.VERIFIED
+    assert "# src/utils.py" in captured["overview"]
+    assert "import as `src.utils`" in captured["overview"]
+    assert "def helper(value)" in captured["overview"]
+    assert (tools.resolve_project("demo") / "src" / "__init__.py").is_file()
+    assert (
+        tools.resolve_project("demo")
+        / "src"
+        / "features"
+        / "__init__.py"
+    ).is_file()
+    assert (
+        tools.resolve_project("demo")
+        / "src"
+        / "features"
+        / "app"
+        / "__init__.py"
+    ).is_file()
 
 
 def test_eof_on_input_rejects(monkeypatch):

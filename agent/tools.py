@@ -1,8 +1,12 @@
 import json
 import re
+import subprocess
+import sys
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Protocol
 
 # Anchor everything to the repository root, not the current working directory,
 # so running SkyNet from another folder does not scatter workspaces and logs.
@@ -13,6 +17,7 @@ LOG_DIR = (ROOT / "logs").resolve()
 
 MAX_SLUG_LENGTH = 64
 MAX_FILE_BYTES = 200_000
+FORMAT_TIMEOUT = 30
 
 IGNORED_DIRS = {
     "__pycache__",
@@ -25,6 +30,86 @@ IGNORED_DIRS = {
 }
 
 _RUN_ID: str | None = None
+
+
+@dataclass
+class ToolResult:
+    name: str
+    passed: bool
+    stdout: str = ""
+    stderr: str = ""
+
+
+class RegisteredTool(Protocol):
+    def run(self, project_slug: str, relative_path: str) -> ToolResult: ...
+
+
+class ToolRegistry:
+    def __init__(self):
+        self._tools: dict[str, RegisteredTool] = {}
+
+    def register(self, name: str, tool: RegisteredTool) -> None:
+        if not name or name in self._tools:
+            raise ValueError(f"Tool name is empty or already registered: {name!r}")
+        self._tools[name] = tool
+
+    def run(
+        self,
+        name: str,
+        project_slug: str,
+        relative_path: str,
+    ) -> ToolResult:
+        try:
+            tool = self._tools[name]
+        except KeyError as error:
+            raise ValueError(f"Unknown tool: {name}") from error
+        return tool.run(project_slug, relative_path)
+
+
+class FormatCodeTool:
+    def run(self, project_slug: str, relative_path: str) -> ToolResult:
+        if not relative_path.endswith(".py"):
+            raise ValueError("FormatCodeTool only formats Python files.")
+
+        project_dir = resolve_project(project_slug)
+        file_path = resolve_project_file(project_slug, relative_path)
+        if not file_path.is_file():
+            return ToolResult(
+                "format_code",
+                False,
+                stderr=f"Cannot format missing file: {relative_path}",
+            )
+
+        command = [sys.executable, "-m", "black", "--quiet", str(file_path)]
+        try:
+            result = subprocess.run(
+                command,
+                cwd=project_dir,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=FORMAT_TIMEOUT,
+                shell=False,
+            )
+        except subprocess.TimeoutExpired:
+            return ToolResult(
+                "format_code",
+                False,
+                stderr=f"Black timed out after {FORMAT_TIMEOUT} seconds.",
+            )
+
+        return ToolResult(
+            "format_code",
+            result.returncode == 0,
+            result.stdout,
+            result.stderr,
+        )
+
+
+TOOL_REGISTRY = ToolRegistry()
+TOOL_REGISTRY.register("format_code", FormatCodeTool())
 
 
 def start_run() -> str:

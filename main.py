@@ -10,7 +10,7 @@ def main() -> int:
         description="Run the local Puppetmaster AI agent prototype."
     )
 
-    parser.add_argument("goal", help="The project goal.")
+    parser.add_argument("goal", nargs="?", help="The project goal.")
 
     parser.add_argument(
         "--project",
@@ -30,7 +30,16 @@ def main() -> int:
         help="Allow building in a project directory that already has files.",
     )
 
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume the saved run for this project.",
+    )
+
     args = parser.parse_args()
+
+    if not args.resume and args.goal is None:
+        parser.error("goal is required unless --resume is used.")
 
     try:
         summary = run_puppetmaster(
@@ -38,6 +47,7 @@ def main() -> int:
             project_slug=args.project,
             auto_mode=args.auto,
             reuse_existing=args.reuse,
+            resume=args.resume,
         )
     except KeyboardInterrupt:
         print("\nInterrupted.")

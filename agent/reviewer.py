@@ -1,20 +1,21 @@
 """Verification of generated code.
 
-IMPORTANT: this is defense in depth, not a real sandbox. Test runs execute
-LLM-written code as your user. The measures below (minimal environment,
-throwaway HOME, no stdin, timeouts, POSIX resource limits, killing the whole
-process group) limit accidents and runaway code. They do NOT stop deliberate
-file or network access. For real isolation, run the pytest command inside a
-container with networking disabled.
+Tests use a network-disabled Docker container when available. If Docker is
+unavailable, host execution remains a compatibility fallback, not a sandbox.
+The project directory is mounted into the container, so Docker is defense in
+depth rather than a boundary against a Docker/kernel escape.
 """
 
+import logging
 import os
 import re
 import signal
 import subprocess
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass
+from pathlib import Path
 
 from agent.context import clip
 from agent.tools import resolve_project, resolve_project_file
@@ -22,6 +23,8 @@ from agent.tools import resolve_project, resolve_project_file
 DEFAULT_TIMEOUT = 60
 MAX_OUTPUT_CHARS = 6000
 MAX_ERROR_CHARS = 4000
+DOCKER_IMAGE = "skynet-pytest-runner:py311"
+DOCKERFILE = "FROM python:3.11-slim\nRUN python -m pip install --no-cache-dir 'pytest>=7.0'\n"
 
 MAX_MEMORY_BYTES = 2 * 1024**3
 MAX_FILE_WRITE_BYTES = 50 * 1024**2
@@ -36,6 +39,8 @@ _PASSTHROUGH_ENV = (
     "LANG",
     "LC_ALL",
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
@@ -192,6 +197,156 @@ def run_command(
         )
 
 
+def _run_tests_in_docker(
+    project_dir: Path,
+    command: list[str] | None = None,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> CommandResult | None:
+    """Run pytest in a network-isolated container.
+
+    Return None when Docker is unavailable so the caller can use the host fallback.
+    """
+    if command is None:
+        command = [
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            "--tb=short",
+            "-p",
+            "no:cacheprovider",
+        ]
+
+    try:
+        availability = subprocess.run(
+            ["docker", "info"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            shell=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired) as error:
+        _LOGGER.warning("Docker is unavailable (%s); running tests on the host.", error)
+        return None
+
+    if availability.returncode != 0:
+        detail = clip(availability.stderr.strip(), 500)
+        _LOGGER.warning(
+            "Docker daemon is unavailable%s; running tests on the host.",
+            f": {detail}" if detail else "",
+        )
+        return None
+
+    image_check = subprocess.run(
+        ["docker", "image", "inspect", DOCKER_IMAGE],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=30,
+        shell=False,
+    )
+    if image_check.returncode != 0:
+        build = subprocess.run(
+            ["docker", "build", "--tag", DOCKER_IMAGE, "-"],
+            input=DOCKERFILE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+            shell=False,
+        )
+        if build.returncode != 0:
+            return CommandResult(
+                ["docker", "build", "--tag", DOCKER_IMAGE, "-"],
+                build.returncode,
+                clip(build.stdout or "", MAX_OUTPUT_CHARS),
+                clip(build.stderr or "", MAX_OUTPUT_CHARS),
+            )
+
+    container_name = f"skynet-tests-{uuid.uuid4().hex}"
+    docker_command = [
+        "docker",
+        "run",
+        "--rm",
+        "--name",
+        container_name,
+        "--network",
+        "none",
+        "--memory",
+        "2g",
+        "--cpus",
+        "2",
+        "--pids-limit",
+        "128",
+        "--mount",
+        f"type=bind,source={project_dir.resolve()},target=/workspace",
+        "--workdir",
+        "/workspace",
+        "--env",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "--env",
+        "PYTHONUNBUFFERED=1",
+        DOCKER_IMAGE,
+        "python",
+        *command[1:],
+    ]
+
+    process = subprocess.Popen(
+        docker_command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        shell=False,
+    )
+
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        try:
+            stdout, stderr = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = "", ""
+        try:
+            subprocess.run(
+                ["docker", "stop", "--time", "1", container_name],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=5,
+                shell=False,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired) as error:
+            _LOGGER.warning("Could not stop timed-out test container: %s", error)
+        stderr = (
+            f"{stderr}\nTimed out after {timeout}s and the container was stopped. "
+            "The tests may contain an infinite loop or be waiting for input."
+        )
+        return CommandResult(
+            docker_command,
+            -1,
+            clip(stdout or "", MAX_OUTPUT_CHARS),
+            clip(stderr, MAX_OUTPUT_CHARS),
+            timed_out=True,
+        )
+
+    return CommandResult(
+        docker_command,
+        process.returncode,
+        clip(stdout or "", MAX_OUTPUT_CHARS),
+        clip(stderr or "", MAX_OUTPUT_CHARS),
+    )
+
+
 def compile_review(project_slug: str, relative_path: str) -> CommandResult:
     """Syntax-check a file in-process. Compiling never executes the code."""
     command = ["compile", relative_path]
@@ -246,6 +401,10 @@ def run_tests(
         command.append("-x")
 
     command.append(relative)
+
+    docker_result = _run_tests_in_docker(project_path, command, timeout=timeout)
+    if docker_result is not None:
+        return docker_result
 
     return run_command(project_slug, command, timeout=timeout)
 

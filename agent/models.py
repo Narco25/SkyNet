@@ -5,7 +5,6 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 MIN_TASKS = 2
 MAX_TASKS = 5
-MAX_PATH_DEPTH = 3
 
 
 def validate_source_path(value: str) -> str:
@@ -29,9 +28,6 @@ def validate_source_path(value: str) -> str:
 
     if ".." in path.parts:
         raise ValueError("file_path must not contain '..'")
-
-    if len(path.parts) > MAX_PATH_DEPTH:
-        raise ValueError(f"file_path may be at most {MAX_PATH_DEPTH} levels deep")
 
     if path.suffix != ".py":
         raise ValueError("file_path must end in .py")

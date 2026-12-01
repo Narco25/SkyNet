@@ -35,3 +35,4 @@ ollama-data/
 
 # Generated workspace state
 workspace/
+.skynet_state.json

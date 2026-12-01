@@ -77,7 +77,7 @@ def extract_signatures(source: str) -> str:
 def project_overview(
     project_slug: str,
     exclude: Iterable[str] = (),
-    max_chars: int = 3000,
+    max_chars: int | None = 3000,
 ) -> str:
     """Summarise the project's other source files by signature only."""
     excluded = set(exclude)
@@ -100,4 +100,5 @@ def project_overview(
     if not sections:
         return "(no other source files yet)"
 
-    return clip("\n\n".join(sections), max_chars, head=max_chars)
+    overview = "\n\n".join(sections)
+    return overview if max_chars is None else clip(overview, max_chars, head=max_chars)
